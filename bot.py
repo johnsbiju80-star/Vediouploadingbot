@@ -33,6 +33,7 @@ from datetime import datetime
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import aiohttp
+from aiohttp import web
 from dotenv import load_dotenv
 from telethon import Button, TelegramClient, errors, events
 from telethon.tl.types import DocumentAttributeVideo
@@ -66,6 +67,9 @@ MAX_RETRIES = max(1, env_int("MAX_RETRIES", 3))
 QUEUE_MAX = max(1, env_int("QUEUE_MAX", 200))
 PROGRESS_INTERVAL = max(2, env_int("PROGRESS_INTERVAL", 3))
 REMUX_SKIP_BYTES = 1200 * 1024 * 1024  # skip faststart remux for huge ready mp4s
+
+PORT = env_int("PORT", 0)  # Render web services set this
+SELF_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 
 BOT_NAME = "सेक्सी सहाय"
 START_TIME = time.time()
@@ -478,6 +482,17 @@ async def dl_direct(job: Job, url: str, workdir: str, referer: str | None = None
     return path, prog.title
 
 
+def ytdlp_impersonation() -> dict:
+    """Browser impersonation (needs curl-cffi) to pass basic Cloudflare checks."""
+    try:
+        import curl_cffi  # noqa: F401
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+    except Exception:
+        return {}
+    return {"impersonate": ImpersonateTarget("chrome"),
+            "extractor_args": {"generic": {"impersonate": [""]}}}
+
+
 async def dl_ytdlp(job: Job, url: str, workdir: str, referer: str | None = None):
     import yt_dlp  # imported lazily so /updateytdlp takes effect after restart
     prog = job.prog
@@ -520,6 +535,7 @@ async def dl_ytdlp(job: Job, url: str, workdir: str, referer: str | None = None)
     }
     if os.path.exists(COOKIES_PATH):
         opts["cookiefile"] = COOKIES_PATH
+    opts.update(ytdlp_impersonation())
 
     def run():
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -585,15 +601,39 @@ def extract_candidates(page: str, base: str) -> list[str]:
     return sorted(found, key=score)
 
 
+async def _get_page_cffi(url: str, referer: str | None = None) -> str:
+    try:
+        from curl_cffi.requests import AsyncSession
+    except Exception:
+        return ""
+    try:
+        async with AsyncSession(impersonate="chrome", timeout=30) as cs:
+            r = await cs.get(url, headers={"Referer": referer} if referer else None, allow_redirects=True)
+            return r.text[:4_000_000] if r.status_code == 200 else ""
+    except Exception as e:
+        log.info("curl_cffi fetch failed: %s", e)
+        return ""
+
+
 async def _get_page(session: aiohttp.ClientSession, url: str, referer: str | None = None) -> str:
     h = {"Referer": referer} if referer else {}
-    async with session.get(url, headers=h, allow_redirects=True) as r:
-        data = b""
-        async for chunk in r.content.iter_chunked(65536):
-            data += chunk
-            if len(data) > 4_000_000:
-                break
-    return data.decode("utf-8", errors="ignore")
+    status, text = 0, ""
+    try:
+        async with session.get(url, headers=h, allow_redirects=True) as r:
+            status = r.status
+            data = b""
+            async for chunk in r.content.iter_chunked(65536):
+                data += chunk
+                if len(data) > 4_000_000:
+                    break
+        text = data.decode("utf-8", errors="ignore")
+    except Exception as e:
+        log.info("aiohttp page fetch failed: %s", e)
+    if status in (403, 429, 503) or not text or "Just a moment" in text[:4000]:
+        alt = await _get_page_cffi(url, referer)
+        if alt:
+            return alt
+    return text
 
 
 async def scrape_candidates(url: str) -> list[str]:
@@ -1530,8 +1570,10 @@ async def c_info(event, arg):
 
     def run():
         import yt_dlp
-        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True,
-                               "playlist_items": "1", "http_headers": {"User-Agent": UA}}) as ydl:
+        o = {"quiet": True, "no_warnings": True, "noplaylist": True,
+             "playlist_items": "1", "http_headers": {"User-Agent": UA}}
+        o.update(ytdlp_impersonation())
+        with yt_dlp.YoutubeDL(o) as ydl:
             return ydl.extract_info(url, download=False)
 
     try:
@@ -1570,7 +1612,7 @@ async def c_cookies(event, arg):
 async def c_update(event, arg):
     m = await event.respond("⬆️ Updating yt-dlp…")
     proc = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "pip", "install", "-U", "--no-cache-dir", "yt-dlp[default]",
+        sys.executable, "-m", "pip", "install", "-U", "--no-cache-dir", "yt-dlp[default,curl-cffi]",
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
     out, _ = await proc.communicate()
     await m.edit(f"<pre>{esc(out.decode(errors='ignore')[-500:])}</pre>\n🔄 Restarting…", parse_mode="html")
@@ -1704,11 +1746,42 @@ async def recover_jobs() -> int:
     return len(rows)
 
 
+async def keepalive():
+    """Free Render web services sleep after 15 min without inbound HTTP."""
+    while True:
+        await asyncio.sleep(540)
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as s:
+                async with s.get(SELF_URL + "/health") as r:
+                    await r.read()
+        except Exception as e:
+            log.debug("keepalive ping failed: %s", e)
+
+
+async def start_web():
+    if not PORT:
+        return
+
+    async def ok(_request):
+        return web.Response(text="ok")
+
+    app = web.Application()
+    app.router.add_get("/", ok)
+    app.router.add_get("/health", ok)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+    log.info("Health server listening on :%s", PORT)
+    if SELF_URL:
+        asyncio.create_task(keepalive())
+
+
 async def main():
     global client, QUEUE, RUN, db
     if not (BOT_TOKEN and API_ID and API_HASH):
         log.error("Missing BOT_TOKEN / API_ID / API_HASH. Get API_ID + API_HASH at https://my.telegram.org")
         sys.exit(1)
+    await start_web()
     os.makedirs(DL_DIR, exist_ok=True)
     for name in os.listdir(DL_DIR):  # leftovers from a crash
         shutil.rmtree(os.path.join(DL_DIR, name), ignore_errors=True)
@@ -1730,7 +1803,7 @@ async def main():
     recovered = await recover_jobs()
     loop = asyncio.get_running_loop()
     try:
-        loop.add_signal_handler(signal.SIGTERM, lambda: asyncio.create_task(client.disconnect()))
+        loop.add_signal_handler(signal.SIGTERM, lambda: asyncio.ensure_future(client.disconnect()))
     except NotImplementedError:
         pass
     log.info("Online as @%s · owner=%s · channel=%s · max file %s MB",

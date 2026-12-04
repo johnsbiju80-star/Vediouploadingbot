@@ -1,0 +1,35 @@
+services:
+  - type: worker                     # background process, no HTTP port needed
+    name: sahay-video-bot
+    runtime: docker
+    plan: starter                    # disks need a paid plan
+    region: singapore                # closest Render region to India
+    dockerfilePath: ./Dockerfile
+    autoDeployTrigger: commit
+    disk:
+      name: botdata
+      mountPath: /var/data
+      sizeGB: 10                     # 2 GB video needs ~4 GB while processing
+    envVars:
+      # ---- secrets: set these in the Render dashboard (never commit them)
+      - key: BOT_TOKEN
+        sync: false
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      # ---- config
+      - key: OWNER_ID
+        value: "8215455394"
+      - key: CHANNEL_ID
+        value: "@indiansexvedioss"
+      - key: DATA_DIR
+        value: /var/data
+      - key: MAX_FILE_MB
+        value: "1990"
+      - key: MAX_CONCURRENT
+        value: "1"                   # raise to 2 only if you have 10 GB+ free disk
+      - key: MAX_RETRIES
+        value: "3"
+      - key: QUEUE_MAX
+        value: "200"

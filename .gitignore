@@ -1,0 +1,10 @@
+.env
+data/
+*.session
+*.session-journal
+*.db
+__pycache__/
+*.pyc
+cookies.txt
+.venv/
+venv/
